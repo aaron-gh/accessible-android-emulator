@@ -67,7 +67,7 @@ struct Finger {
 struct State {
     covers: Vec<Cover>,
     hook: HWINEVENTHOOK,
-    queue: tokio::sync::mpsc::UnboundedSender<Vec<ScreenTouch>>,
+    queue: tokio::sync::mpsc::UnboundedSender<(Vec<ScreenTouch>, bool)>,
     /// Fingers down, by Windows' pointer id.
     fingers: HashMap<u32, Finger>,
     /// Hidden by a mouse click until AAE's window is activated again.
@@ -97,12 +97,13 @@ pub fn start(session: Arc<Session>) {
         return;
     }
     // Touches go through one queue, so they reach the device in order.
-    let (queue, mut touches) = tokio::sync::mpsc::unbounded_channel::<Vec<ScreenTouch>>();
+    let (queue, mut touches) = tokio::sync::mpsc::unbounded_channel::<(Vec<ScreenTouch>, bool)>();
     crate::app::spawn(async move {
-        while let Some(touches) = touches.recv().await {
+        while let Some((touches, all_lifted)) = touches.recv().await {
             if let Err(e) = session.clone().screen_touches(touches).await {
                 tracing::debug!("touch: {e}");
             }
+            crate::app::note_touch_activity(Some(session.clone()), all_lifted);
         }
     });
     let hook = unsafe {
@@ -295,7 +296,7 @@ fn lift_all(state: &mut State) {
         })
         .collect();
     if !lifted.is_empty() {
-        let _ = state.queue.send(lifted);
+        let _ = state.queue.send((lifted, true));
     }
 }
 
@@ -402,12 +403,15 @@ fn pointer_moved(hwnd: HWND, msg: u32, pointer: u32) -> bool {
         } else {
             state.fingers.remove(&pointer);
         }
-        let _ = state.queue.send(vec![ScreenTouch {
-            id: finger.id,
-            x: finger.x,
-            y: finger.y,
-            down,
-        }]);
+        let _ = state.queue.send((
+            vec![ScreenTouch {
+                id: finger.id,
+                x: finger.x,
+                y: finger.y,
+                down,
+            }],
+            state.fingers.is_empty(),
+        ));
         true
     })
 }

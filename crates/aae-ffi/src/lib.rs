@@ -884,13 +884,13 @@ impl Session {
     }
 
     /// Streams touches to the device, so they reach it as fast as they come.
-    fn pad_send(&self, points: Vec<aae_core::control::TouchPoint>) {
+    fn send_touches(&self, points: Vec<aae_core::control::TouchPoint>) {
         if points.is_empty() {
             return;
         }
-        let mut pad = self.pad.lock().unwrap();
-        let stream = pad.get_or_insert_with(|| self.controller.touch_stream());
-        let _ = stream.send(points);
+        let mut stream = self.touch_stream.lock().unwrap();
+        let tx = stream.get_or_insert_with(|| self.controller.touch_stream());
+        let _ = tx.send(points);
     }
 
     async fn gesture(
@@ -1917,10 +1917,10 @@ pub struct Session {
     screen: tokio::sync::Mutex<Option<gestures::Screen>>,
     /// The touches that lift fingers a held gesture left down.
     held: tokio::sync::Mutex<Option<Vec<aae_core::control::TouchPoint>>>,
-    /// Fingers down from the computer's touch screen.
+    /// Fingers down from the computer's touch screen or touchpad.
     touching: tokio::sync::Mutex<Touching>,
-    /// Where touchpad touches go, once one has.
-    pad: Mutex<Option<mpsc::UnboundedSender<Vec<aae_core::control::TouchPoint>>>>,
+    /// Where live and replayed touches go, once one has.
+    touch_stream: Mutex<Option<mpsc::UnboundedSender<Vec<aae_core::control::TouchPoint>>>>,
     /// The keyboard layout in use, and characters being typed with it.
     typing: Mutex<Typing>,
 }
@@ -1986,42 +1986,19 @@ impl Session {
     }
 
     /// Moves, puts down or lifts fingers from the computer's touch screen,
-    /// each by its id, in one event. Which way the device is turned is read
-    /// when the first finger goes down. Call one at a time, in order.
+    /// each by its id, in one event. Shares the touch state, screen reading
+    /// and stream with `touch_screen`.
     pub async fn screen_touches(self: Arc<Self>, touches: Vec<ScreenTouch>) -> Result<(), AaeError> {
-        on_runtime(async move {
-            let mut touching = self.touching.lock().await;
-            let screen = match touching.screen {
-                Some(screen) => screen,
-                None => self.screen().await?,
-            };
-            let (width, height) = gestures::user_size(&screen);
-            let points: Vec<_> = touches
-                .iter()
-                .map(|t| {
-                    let x = (t.x.clamp(0.0, 1.0) * width).min(width - 1.0);
-                    let y = (t.y.clamp(0.0, 1.0) * height).min(height - 1.0);
-                    let (x, y) = gestures::to_touchscreen(&screen, x, y);
-                    aae_core::control::TouchPoint {
-                        id: t.id,
-                        x,
-                        y,
-                        down: t.down,
-                    }
-                })
-                .collect();
-            let sent = self.controller.touch_points(&points).await;
-            for t in &touches {
-                if t.down {
-                    touching.down.insert(t.id);
-                } else {
-                    touching.down.remove(&t.id);
-                }
-            }
-            touching.screen = (!touching.down.is_empty()).then_some(screen);
-            Ok(sent?)
-        })
-        .await
+        let touches = touches
+            .into_iter()
+            .map(|t| PadTouch {
+                id: t.id,
+                x: t.x,
+                y: t.y,
+                down: t.down,
+            })
+            .collect();
+        self.touch_screen(touches).await
     }
 
     pub fn device_id(&self) -> String {
@@ -2139,7 +2116,7 @@ impl Session {
             screen: tokio::sync::Mutex::new(None),
             held: tokio::sync::Mutex::new(None),
             touching: tokio::sync::Mutex::new(Touching::default()),
-            pad: Mutex::new(None),
+            touch_stream: Mutex::new(None),
             typing: Mutex::new(Typing {
                 chosen: device_meta.keyboard_layout.is_some(),
                 ..Typing::new(keyboard_layouts::for_device(&device_meta))
@@ -2887,19 +2864,22 @@ impl Session {
     pub async fn touch_screen(self: Arc<Self>, touches: Vec<PadTouch>) -> Result<(), AaeError> {
         on_runtime(async move {
             // Nothing here stops a lift going, or Android keeps the finger.
-            let mut held = self.held.lock().await;
+            let mut touching = self.touching.lock().await;
             let mut failed: Option<AaeError> = None;
-            if let Some(release) = held.take()
+            if let Some(release) = self.held.lock().await.take()
                 && let Err(e) = gestures::lift(&self.controller, &release).await
             {
                 failed = Some(e.into());
             }
-            let screen = match self.last_screen().await {
-                Ok(screen) => Some(screen),
-                Err(e) => {
-                    failed = Some(e);
-                    None
-                }
+            let screen = match touching.screen {
+                Some(screen) => Some(screen),
+                None => match self.last_screen().await {
+                    Ok(screen) => Some(screen),
+                    Err(e) => {
+                        failed = Some(e);
+                        None
+                    }
+                },
             };
             let points: Vec<aae_core::control::TouchPoint> = touches
                 .iter()
@@ -2915,7 +2895,15 @@ impl Session {
                     }
                 })
                 .collect();
-            self.pad_send(points);
+            self.send_touches(points);
+            for t in &touches {
+                if t.down {
+                    touching.down.insert(t.id);
+                } else {
+                    touching.down.remove(&t.id);
+                }
+            }
+            touching.screen = screen.filter(|_| !touching.down.is_empty());
             match failed {
                 Some(e) => Err(e),
                 None => Ok(()),
@@ -2947,7 +2935,7 @@ impl Session {
             let start = tokio::time::Instant::now();
             for frame in gestures::replay(&screen, &tracks, (pad_width_mm, pad_height_mm)) {
                 tokio::time::sleep_until(start + std::time::Duration::from_millis(frame.at)).await;
-                self.pad_send(frame.touches);
+                self.send_touches(frame.touches);
             }
             Ok(())
         })

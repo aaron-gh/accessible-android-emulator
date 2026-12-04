@@ -1908,7 +1908,7 @@ fn enter_device_mode(gestures: bool) {
                 );
                 return;
             }
-            crate::touch::start(session);
+            crate::touch::start(session.clone());
             let return_button = with(|app| {
                 app.device_mode = Some(id);
                 app.gesture_mode = gestures;
@@ -2024,8 +2024,30 @@ fn touchpad_live(touches: Vec<touchpad::Touch>) {
     });
 }
 
-/// How long the touchpad is left alone before the device's rotation is read.
-const TOUCHPAD_QUIET: Duration = Duration::from_secs(1);
+/// How long touches are left alone before the device's rotation is read.
+const TOUCH_QUIET: Duration = Duration::from_secs(1);
+
+static TOUCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SCREEN_READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the device's rotation once touches have been off for a moment, one
+/// reading at a time. Reading straight after each lift keeps the device busy
+/// just as the next swipe comes, which stretches its timing.
+pub(crate) fn note_touch_activity(session: Option<Arc<Session>>, all_lifted: bool) {
+    use std::sync::atomic::Ordering;
+    let touches = TOUCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if all_lifted && let Some(s) = session {
+        spawn(async move {
+            tokio::time::sleep(TOUCH_QUIET).await;
+            if TOUCH_GEN.load(Ordering::SeqCst) == touches
+                && !SCREEN_READING.swap(true, Ordering::SeqCst)
+            {
+                let _ = s.refresh_screen().await;
+                SCREEN_READING.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+}
 
 /// Queues touches for the device in use; `all_lifted` once they leave no
 /// finger down.
@@ -2061,25 +2083,7 @@ fn touchpad_job(
                     say_error(e);
                 }
             }
-            // The device may have turned; read it once fingers have been off
-            // for a moment, one reading at a time. Reading straight after
-            // each lift keeps the device busy just as the next swipe comes,
-            // which stretches its timing.
-            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-            static TOUCHES: AtomicU64 = AtomicU64::new(0);
-            static READING: AtomicBool = AtomicBool::new(false);
-            let touches = TOUCHES.fetch_add(1, Ordering::SeqCst) + 1;
-            if all_lifted {
-                spawn(async move {
-                    tokio::time::sleep(TOUCHPAD_QUIET).await;
-                    if TOUCHES.load(Ordering::SeqCst) == touches
-                        && !READING.swap(true, Ordering::SeqCst)
-                    {
-                        let _ = s.refresh_screen().await;
-                        READING.store(false, Ordering::SeqCst);
-                    }
-                });
-            }
+            note_touch_activity(Some(s), all_lifted);
             Ok(())
         })
     });
