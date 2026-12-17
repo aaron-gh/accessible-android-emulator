@@ -465,49 +465,102 @@ pub async fn lift(controller: &Controller, release: &[TouchPoint]) -> Result<()>
 /// How often a drag's finger moves.
 const DRAG_STEP_MS: u64 = 16;
 
-/// Puts one finger down at the first point, holds it for `hold_ms` so touch
-/// exploration starts, moves it through the other points, taking `move_ms`
-/// for each part, holds it at the last point for `end_hold_ms`, then lifts
-/// it. Points are in pixels of the screen as the user sees it.
+/// A point of a drag, in pixels of the screen as the user sees it, with how
+/// long the finger takes to get there from the point before and how long it
+/// rests there. `None` takes the drag's defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragPoint {
+    pub x: i32,
+    pub y: i32,
+    pub move_ms: Option<u64>,
+    pub hold_ms: Option<u64>,
+}
+
+impl DragPoint {
+    /// Reads `X,Y`, optionally followed by `:MOVE` (milliseconds to get there)
+    /// and `+HOLD` (milliseconds to rest there), such as `540,1400:120+700`.
+    pub fn parse(text: &str) -> Option<DragPoint> {
+        let (rest, hold_ms) = match text.split_once('+') {
+            Some((rest, hold)) => (rest, Some(hold.trim().parse().ok()?)),
+            None => (text, None),
+        };
+        let (xy, move_ms) = match rest.split_once(':') {
+            Some((xy, ms)) => (xy, Some(ms.trim().parse().ok()?)),
+            None => (rest, None),
+        };
+        let (x, y) = xy.split_once(',')?;
+        Some(DragPoint {
+            x: x.trim().parse().ok()?,
+            y: y.trim().parse().ok()?,
+            move_ms,
+            hold_ms,
+        })
+    }
+}
+
+/// The times, in milliseconds from the finger going down, and positions of
+/// a drag through `points`. The finger rests at the first point for its hold
+/// or `hold_ms`, takes each point's move time or `move_ms` to reach it, rests
+/// there for its hold (at the last point, its hold or `end_hold_ms`; at the
+/// others, its hold or none), then lifts. Positions are moved every
+/// [`DRAG_STEP_MS`]. The last entry is where the finger lifts.
+fn drag_path(
+    points: &[DragPoint],
+    hold_ms: u64,
+    move_ms: u64,
+    end_hold_ms: u64,
+) -> Vec<(u64, (f64, f64))> {
+    let Some(first) = points.first() else {
+        return Vec::new();
+    };
+    let point = |p: &DragPoint| (p.x as f64, p.y as f64);
+    let mut path = vec![(0, point(first))];
+    let mut at = first.hold_ms.unwrap_or(hold_ms);
+    for (i, pair) in points.windows(2).enumerate() {
+        let (a, b) = (point(&pair[0]), point(&pair[1]));
+        let steps = (pair[1].move_ms.unwrap_or(move_ms) / DRAG_STEP_MS).max(1);
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            at += DRAG_STEP_MS;
+            path.push((at, (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)));
+        }
+        let last = i + 2 == points.len();
+        at += pair[1].hold_ms.unwrap_or(if last { end_hold_ms } else { 0 });
+    }
+    if points.len() == 1 {
+        at += end_hold_ms;
+    }
+    let last = point(points.last().unwrap_or(first));
+    path.push((at, last));
+    path
+}
+
+/// Puts one finger down at the first point, moves it through the other
+/// points and lifts it at the last, with the times [`drag_path`] gives: by
+/// default it rests `hold_ms` at the first point so touch exploration starts,
+/// takes `move_ms` for each part and rests `end_hold_ms` at the last point.
 pub async fn drag(
     controller: &Controller,
     screen: &Screen,
-    points: &[(i32, i32)],
+    points: &[DragPoint],
     hold_ms: u64,
     move_ms: u64,
     end_hold_ms: u64,
 ) -> Result<()> {
-    let Some(&first) = points.first() else {
-        return Ok(());
-    };
     let finger = |(x, y): (f64, f64), down: bool| {
         let (x, y) = to_touchscreen(screen, x, y);
         vec![TouchPoint { id: 0, x, y, down }]
     };
-    let point = |(x, y): (i32, i32)| (x as f64, y as f64);
-    let mut frames = vec![Frame {
-        at: 0,
-        touches: finger(point(first), true),
-    }];
-    let mut at = hold_ms;
-    let steps = (move_ms / DRAG_STEP_MS).max(1);
-    for pair in points.windows(2) {
-        let (a, b) = (point(pair[0]), point(pair[1]));
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            at += DRAG_STEP_MS;
-            frames.push(Frame {
-                at,
-                touches: finger((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t), true),
-            });
-        }
-    }
-    at += end_hold_ms;
-    let last = point(*points.last().unwrap_or(&first));
-    frames.push(Frame {
-        at,
-        touches: finger(last, false),
-    });
+    let path = drag_path(points, hold_ms, move_ms, end_hold_ms);
+    let count = path.len();
+    let frames = path
+        .into_iter()
+        .enumerate()
+        .map(|(i, (at, position))| Frame {
+            at,
+            touches: finger(position, i + 1 < count),
+        })
+        .collect();
     play(controller, frames).await
 }
 
@@ -523,6 +576,41 @@ async fn play(controller: &Controller, frames: Vec<Frame>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_drag_points() {
+        assert_eq!(
+            DragPoint::parse("540,1400"),
+            Some(DragPoint { x: 540, y: 1400, move_ms: None, hold_ms: None })
+        );
+        assert_eq!(
+            DragPoint::parse("540,1400:120+700"),
+            Some(DragPoint { x: 540, y: 1400, move_ms: Some(120), hold_ms: Some(700) })
+        );
+        assert_eq!(
+            DragPoint::parse("540, 1400+0"),
+            Some(DragPoint { x: 540, y: 1400, move_ms: None, hold_ms: Some(0) })
+        );
+        assert_eq!(DragPoint::parse("540"), None);
+        assert_eq!(DragPoint::parse("540,1400:fast"), None);
+    }
+
+    #[test]
+    fn drag_rests_where_points_say() {
+        let p = |text| DragPoint::parse(text).unwrap();
+        // Down at once, swipe down in 96 ms, rest 700 ms, explore up in 320 ms, lift.
+        let path = drag_path(&[p("540,800+0"), p("540,1400:96+700"), p("540,600:320")], 800, 300, 500);
+        assert_eq!(path.first(), Some(&(0, (540.0, 800.0))));
+        // Six steps of 16 ms reach the second point at 96 ms.
+        assert_eq!(path[6], (96, (540.0, 1400.0)));
+        // The next move starts after the rest.
+        assert_eq!(path[7].0, 96 + 700 + 16);
+        let lift = *path.last().unwrap();
+        assert_eq!(lift, (96 + 700 + 320 + 500, (540.0, 600.0)));
+        // Without times, the defaults of the plain drag.
+        let plain = drag_path(&[p("100,100"), p("200,100")], 800, 32, 500);
+        assert_eq!(plain, vec![(0, (100.0, 100.0)), (816, (150.0, 100.0)), (832, (200.0, 100.0)), (1332, (200.0, 100.0))]);
+    }
 
     #[test]
     fn reads_gesture_names() {

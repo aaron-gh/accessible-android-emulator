@@ -387,11 +387,13 @@ enum Command {
     },
     /// Hold one finger down, drag it through points, then lift it, as when
     /// exploring by touch. Points are X,Y in the pixel positions the
-    /// accessibility inspector reports.
+    /// accessibility inspector reports. X,Y:MOVE takes MOVE milliseconds to
+    /// get to the point, and X,Y+HOLD rests HOLD milliseconds there, such as
+    /// 540,1400:100+700 for a swipe that rests before it goes on.
     Drag {
         device: String,
-        #[arg(value_parser = parse_point, required = true)]
-        points: Vec<(i32, i32)>,
+        #[arg(value_parser = parse_drag_point, required = true)]
+        points: Vec<aae_core::gestures::DragPoint>,
         /// Milliseconds the finger stays at the first point before moving.
         #[arg(long, default_value_t = 800)]
         hold: u64,
@@ -3450,6 +3452,12 @@ fn ask_part(part: &provision::AppPart, package: &str) -> Result<bool> {
 }
 
 /// Reads a point given as "X,Y".
+fn parse_drag_point(text: &str) -> Result<aae_core::gestures::DragPoint, String> {
+    aae_core::gestures::DragPoint::parse(text).ok_or_else(|| {
+        format!("\"{text}\" is not a point. Give it as X,Y, X,Y:MOVE, X,Y+HOLD or X,Y:MOVE+HOLD, such as 540,1400:100+700.")
+    })
+}
+
 fn parse_point(text: &str) -> Result<(i32, i32), String> {
     text.split_once(',')
         .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
